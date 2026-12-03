@@ -1,6 +1,5 @@
 node_modules
 # Keep environment variables out of version control
-.env
 
 # zip files
 *.zip
@@ -23,3 +22,4 @@ CLOUDINARY_SETUP.md
 LEAVE_REQUEST_SETUP.md
 
 /src/generated/prisma
+config.bat
