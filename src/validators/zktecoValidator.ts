@@ -113,6 +113,8 @@ export const getAttendanceDataValidator = [
 
   query("limit")
     .optional()
+    // Personal attendance combines marked and missing days before client-side pagination.
+    .if((value, { req }) => !(value === "-1" && req.query?.scope === "personal"))
     .isInt({ min: 1, max: 500 })
     .withMessage("Limit must be between 1 and 500"),
 ];

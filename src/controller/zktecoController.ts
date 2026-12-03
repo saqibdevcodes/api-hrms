@@ -180,6 +180,7 @@ export class ZKTecoController {
         search,
         arrivalStatus,
         scope,
+        allTime,
         page = 1,
         limit = 50,
       } = req.query;
@@ -371,7 +372,9 @@ export class ZKTecoController {
       let selectedDate: string | null = null;
 
       // If user sends date filters, use them normally
-      if (startDate || endDate) {
+      if (allTime === "true" && scope === "personal") {
+        // Keep the employee authorization above, but do not restrict historical dates.
+      } else if (startDate || endDate) {
         const filterStartDate = (startDate as string) || (endDate as string);
         const filterEndDate = (endDate as string) || filterStartDate;
 
@@ -821,7 +824,10 @@ export class ZKTecoController {
 
       const total = filteredRecords.length;
 
-      const paginatedRecords = filteredRecords.slice(skip, skip + take);
+      const allPersonalRecords = scope === "personal" && limitNumber === -1;
+      const paginatedRecords = allPersonalRecords
+        ? filteredRecords
+        : filteredRecords.slice(skip, skip + take);
 
       const departments = await prisma.department.findMany({
         where: {
@@ -850,8 +856,8 @@ export class ZKTecoController {
             limit: limitNumber,
             total,
             totalRecords: total,
-            pages: Math.ceil(total / limitNumber),
-            totalPages: Math.ceil(total / limitNumber),
+            pages: allPersonalRecords ? 1 : Math.ceil(total / limitNumber),
+            totalPages: allPersonalRecords ? 1 : Math.ceil(total / limitNumber),
           },
         },
       });
@@ -2928,6 +2934,19 @@ export class ZKTecoController {
           });
 
           if (user) {
+            const canManageReasons = ["HR", "ADMIN", "SUPERADMIN"].includes(currentUser?.role || "");
+            if (user.id !== currentUser?.id && !canManageReasons) {
+              res.status(403).json({
+                success: false,
+                message: "You can only add reasons for your own attendance records",
+              });
+              return;
+            }
+            const today = new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Karachi" });
+            if (dateStr > today) {
+              res.status(400).json({ success: false, message: "Cannot submit a reason for a future date" });
+              return;
+            }
             const dateObj = new Date(`${dateStr}T00:00:00.000Z`);
 
             record = await prisma.attendance.upsert({
@@ -3042,10 +3061,10 @@ export class ZKTecoController {
         return;
       }
 
-      if (reason.trim().length < 10) {
+      if (reason.trim().length < 5) {
         res.status(400).json({
           success: false,
-          message: "Reason must be at least 10 characters long",
+          message: "Reason must be at least 5 characters long",
         });
         return;
       }
@@ -3087,6 +3106,19 @@ export class ZKTecoController {
           });
 
           if (user) {
+            const canManageReasons = ["HR", "ADMIN", "SUPERADMIN"].includes(currentUser?.role || "");
+            if (user.id !== currentUser?.id && !canManageReasons) {
+              res.status(403).json({
+                success: false,
+                message: "You can only add reasons for your own attendance records",
+              });
+              return;
+            }
+            const today = new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Karachi" });
+            if (dateStr > today) {
+              res.status(400).json({ success: false, message: "Cannot submit a reason for a future date" });
+              return;
+            }
             const dateObj = new Date(`${dateStr}T00:00:00.000Z`);
 
             record = await prisma.attendance.upsert({
@@ -4620,7 +4652,11 @@ export class ZKTecoController {
 
   static async getUnmarkedAttendance(req: Request, res: Response) {
     try {
-      const { startDate, endDate, date, companyId, departmentId, search } = req.query;
+      const { startDate, endDate, date, companyId, departmentId, search, allTime } = req.query;
+      const currentUser = (req as AuthenticatedRequest).user;
+      const { scope } = req.query;
+      const isPrivileged = ["ADMIN", "HR", "SUPERADMIN"].includes(currentUser?.role || "");
+      const isPersonal = scope === "personal" || (!isPrivileged && scope !== "team");
 
       const pageNumber = Number(req.query.page) || 1;
       const limitNumber = req.query.limit ? Number(req.query.limit) : 5000;
@@ -4641,6 +4677,34 @@ export class ZKTecoController {
         const temp = startStr;
         startStr = endStr;
         endStr = temp;
+      }
+
+      if (isPersonal) {
+        // Missing days start with employment/history and never extend into the future.
+        const [employee, firstAttendance] = await Promise.all([
+          prisma.user.findUnique({
+            where: { id: currentUser?.id },
+            select: { dateOfJoining: true, hireDate: true, createdAt: true },
+          }),
+          prisma.attendance.findFirst({
+            where: { employeeId: currentUser?.id },
+            orderBy: { date: "asc" },
+            select: { date: true },
+          }),
+        ]);
+        const employmentStart = employee?.dateOfJoining || employee?.hireDate;
+        const historyStart = [employmentStart, firstAttendance?.date]
+          .filter((value): value is Date => Boolean(value))
+          .map((value) => new Date(value).toISOString().slice(0, 10))
+          .sort()[0] || (employee?.createdAt ? new Date(employee.createdAt).toISOString().slice(0, 10) : todayStr);
+
+        if (allTime === "true") {
+          startStr = historyStart;
+          endStr = todayStr;
+        } else {
+          startStr = startStr < historyStart ? historyStart : startStr;
+          endStr = endStr > todayStr ? todayStr : endStr;
+        }
       }
 
       // Fetch registered off days from database
@@ -4666,9 +4730,9 @@ export class ZKTecoController {
       const cur = new Date(`${startStr}T00:00:00.000Z`);
       const end = new Date(`${endStr}T00:00:00.000Z`);
 
-      const diffTime = Math.abs(end.getTime() - cur.getTime());
+      const diffTime = end.getTime() - cur.getTime();
       const diffDays = Math.ceil(diffTime / (1000 * 60 * 60 * 24)) + 1;
-      const maxDays = Math.min(diffDays, 31);
+      const maxDays = isPersonal ? diffDays : Math.min(diffDays, 31);
 
       let totalOffDaysCount = 0;
 
@@ -4711,16 +4775,6 @@ export class ZKTecoController {
       const overallStart = new Date(`${datesList[0]}T00:00:00.000Z`);
       const overallEnd = new Date(`${datesList[datesList.length - 1]}T00:00:00.000Z`);
       overallEnd.setUTCDate(overallEnd.getUTCDate() + 1);
-
-      const authenticatedRequest = req as any;
-      const currentUser = authenticatedRequest.user;
-      const { scope } = req.query;
-
-      const isPrivileged = ["ADMIN", "HR", "SUPERADMIN"].includes(currentUser?.role);
-      const isLineManager =
-        currentUser?.role === "MANAGER" ||
-        currentUser?.userRank === "LINE_MANAGER" ||
-        currentUser?.userRank === "MANAGER";
 
       const userWhere: any = {
         isActive: true,
@@ -4826,6 +4880,7 @@ export class ZKTecoController {
 
       const markedAttendances = await prisma.attendance.findMany({
         where: {
+          ...(isPersonal ? { employeeId: currentUser?.id } : {}),
           date: {
             gte: overallStart,
             lt: overallEnd,
@@ -4840,13 +4895,14 @@ export class ZKTecoController {
             gte: overallStart,
             lt: overallEnd,
           },
-          userId: { not: null },
+          userId: isPersonal ? currentUser?.id : { not: null },
         },
         select: { userId: true, timestamp: true },
       });
 
       const approvedLeaves = await prisma.leaveRequest.findMany({
         where: {
+          ...(isPersonal ? { employeeId: currentUser?.id } : {}),
           status: "APPROVED",
           startDate: { lte: overallEnd },
           endDate: { gte: overallStart },
@@ -4941,7 +4997,10 @@ export class ZKTecoController {
         ? Math.round((totalUnmarkedCount / totalPossibleEmployeeDays) * 100)
         : 0;
 
-      const paginatedUnmarkedRecords = unmarkedRecordsList.slice(skip, skip + take);
+      const allPersonalRecords = isPersonal && limitNumber === -1;
+      const paginatedUnmarkedRecords = allPersonalRecords
+        ? unmarkedRecordsList
+        : unmarkedRecordsList.slice(skip, skip + take);
 
       return res.status(200).json({
         success: true,
@@ -4961,7 +5020,7 @@ export class ZKTecoController {
           total: unmarkedRecordsList.length,
           page: pageNumber,
           limit: limitNumber,
-          totalPages: Math.ceil(unmarkedRecordsList.length / limitNumber) || 1,
+          totalPages: allPersonalRecords ? 1 : Math.ceil(unmarkedRecordsList.length / limitNumber) || 1,
         },
         data: paginatedUnmarkedRecords,
       });
