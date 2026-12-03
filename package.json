@@ -8,6 +8,7 @@
     "vercel-build": "prisma generate && tsc",
     "test": "echo \"Error: no test specified\" && exit 1",
     "test:attendance": "tsx tests/attendance-timing.test.ts",
+    "test:employee-attendance": "tsx tests/employee-attendance-history.test.ts",
     "test:employee-validation": "tsx tests/employee-company-validation.test.ts",
     "test:employee-company-scope": "tsx tests/employee-company-scope.test.ts",
     "test:contract-duration": "tsx tests/contract-type-duration.test.ts",
