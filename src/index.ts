@@ -15,9 +15,6 @@ import { zktecoService } from "./services/zktecoService";
 import { finalizationService } from "./services/finalizationService";
 import { startEmailWorker } from "./workers/emailWorkerRunner";
 import { TicketNotificationService } from "./services/ticketNotificationService";
-import { createRequire } from 'module';
-
-const require = createRequire(import.meta.url);
 
 // Validate environment configuration
 try {
@@ -468,3 +465,8 @@ export const getSocketManager = (): SocketManager => socketManager;
 
 // Export the Express app for Vercel serverless
 export default app;
+
+// Initialize server only if not in Vercel environment
+if (process.env.VERCEL !== "1") {
+  startServer();
+}
