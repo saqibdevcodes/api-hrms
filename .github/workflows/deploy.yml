@@ -1,0 +1,115 @@
+name: CI and deploy to Webuzo
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      run_migrations:
+        description: Apply pending Prisma migrations (back up the database first)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      # Generation and fixture tests do not connect to this database.
+      DATABASE_URL: mysql://ci:ci@127.0.0.1:3306/hrms_ci
+      JWT_SECRET: ci-only-jwt-secret
+      COOKIE_SECRET: ci-only-cookie-secret
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - name: Install locked dependencies without lifecycle scripts
+        run: |
+          rm -f .env
+          npm ci --ignore-scripts
+      - name: Generate Prisma client
+        run: node node_modules/prisma/build/index.js generate
+      - name: Type check and compile
+        run: npm run build
+      - name: Run database-free tests
+        run: npm run test:ci
+      - name: Check deployment script
+        run: |
+          bash -n scripts/deploy-passenger.sh
+          bash tests/deploy-passenger.test.sh
+      - name: Package release (explicit allowlist excludes credentials and uploads)
+        if: github.event_name != 'pull_request'
+        env:
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          node -e 'require("fs").writeFileSync("dist/release.json", JSON.stringify({commit: process.env.COMMIT_SHA}))'
+          tar -czf release.tar.gz dist package.json package-lock.json prisma prisma.config.ts
+      - uses: actions/upload-artifact@v4
+        if: github.event_name != 'pull_request'
+        with:
+          name: passenger-release
+          path: release.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  deploy:
+    needs: ci
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: production
+    concurrency:
+      group: api-hrms-production
+      cancel-in-progress: false
+    env:
+      VPS_HOST: ${{ secrets.VPS_HOST }}
+      VPS_USER: ${{ secrets.VPS_USER }}
+      VPS_PORT: ${{ secrets.VPS_PORT || '22' }}
+      VPS_APP_PATH: ${{ secrets.VPS_APP_PATH || vars.VPS_APP_PATH }}
+      HEALTH_URL: ${{ vars.HEALTH_URL || 'https://api-hr.iriscommunications.cloud/health' }}
+      RELEASE_ID: ${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+      RUN_MIGRATIONS: ${{ inputs.run_migrations && 'true' || 'false' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: passenger-release
+      - name: Configure SSH and validate deployment settings
+        env:
+          SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          [[ "$VPS_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]] || { echo 'Set VPS_HOST to an IPv4 address or hostname'; exit 1; }
+          [[ "$VPS_USER" =~ ^[a-zA-Z_][a-zA-Z0-9_-]*$ ]] || { echo 'Set VPS_USER'; exit 1; }
+          [[ "$VPS_PORT" =~ ^[0-9]+$ ]] || exit 1
+          [[ "$VPS_APP_PATH" =~ ^/home/[a-zA-Z0-9._/-]+$ ]] || { echo 'Set VPS_APP_PATH as a production environment secret or variable with the full Webuzo application path'; exit 1; }
+          [[ "$HEALTH_URL" =~ ^https://[a-zA-Z0-9.-]+/health$ ]] || { echo 'HEALTH_URL must be an HTTPS /health URL'; exit 1; }
+          [[ -n "$SSH_KEY" && -n "$KNOWN_HOSTS" ]] || { echo 'Set VPS_SSH_KEY and VPS_KNOWN_HOSTS'; exit 1; }
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/deploy_key
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/deploy_key ~/.ssh/known_hosts
+      - name: Upload and activate release
+        run: |
+          set -euo pipefail
+          ssh_options=(-i ~/.ssh/deploy_key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=6)
+          incoming=".api-hrms-deploy/incoming/$RELEASE_ID"
+          ssh "${ssh_options[@]}" -p "$VPS_PORT" "$VPS_USER@$VPS_HOST" "umask 077; mkdir -p '$incoming'"
+          scp "${ssh_options[@]}" -P "$VPS_PORT" release.tar.gz scripts/deploy-passenger.sh "$VPS_USER@$VPS_HOST:$incoming/"
+          ssh "${ssh_options[@]}" -p "$VPS_PORT" "$VPS_USER@$VPS_HOST" \
+            "bash '$incoming/deploy-passenger.sh' '$VPS_APP_PATH' '$RELEASE_ID' '$HEALTH_URL' '$RUN_MIGRATIONS'"
+      - name: Remove runner SSH key
+        if: always()
+        run: rm -f ~/.ssh/deploy_key
