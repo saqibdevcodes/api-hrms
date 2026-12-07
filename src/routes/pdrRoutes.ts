@@ -14,7 +14,7 @@ import {
   updatePdrContentValidator,
   createPdrCycleValidator,
   updatePdrDeadlinesValidator,
-  bulkClosePdrEmployeePortalValidator,
+  updatePdrAssignmentsValidator,
   pdrExportValidator,
 } from "../validators/pdrValidator";
 
@@ -53,6 +53,12 @@ router.get("/statistics", authenticate, PdrController.getPdrStatistics);
 
 // Get/create PDR cycles
 router.get("/cycles", authenticate, PdrController.getCycles);
+router.get(
+  "/assignable-reviewers",
+  authenticate,
+  hrAndAdmin,
+  PdrController.getAssignableReviewers,
+);
 router.post(
   "/cycles",
   authenticate,
@@ -68,6 +74,16 @@ router.patch("/:id/deadlines",
   updatePdrDeadlinesValidator,
   validateRequest, 
   PdrController.updatePdrDeadlines,
+);
+
+// Update line manager and/or director assignments for a specific PDR (HR/Admin/SuperAdmin only)
+router.patch(
+  "/:id/assignments",
+  authenticate,
+  hrAndAdmin,
+  updatePdrAssignmentsValidator,
+  validateRequest,
+  PdrController.updatePdrAssignments,
 );
 
 // Get single PDR by ID
@@ -89,7 +105,7 @@ router.post(
   PdrController.createPdr
 );
 
-// Create bulk PDRs (HR/Admin only)
+// Create bulk PDRs (HR/Admin/SuperAdmin only)
 router.post(
   "/bulk",
   authenticate,
@@ -97,16 +113,6 @@ router.post(
   createBulkPdrValidator,
   validateRequest,
   PdrController.createBulkPdrs
-);
-
-// Close employee access to one or more PDRs now or at a scheduled time.
-router.patch(
-  "/bulk/employee-portal-close",
-  authenticate,
-  hrAndAdmin,
-  bulkClosePdrEmployeePortalValidator,
-  validateRequest,
-  PdrController.bulkCloseEmployeePortal,
 );
 
 // Start filling PDR (Employee or Manager)

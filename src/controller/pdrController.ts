@@ -15,6 +15,54 @@ export class PdrController {
     return ["HR", "ADMIN", "SUPERADMIN"].includes(req.user?.role || "");
   }
 
+  private static isAdminOrSuperAdmin(req: AuthenticatedRequest) {
+    return ["ADMIN", "SUPERADMIN"].includes(req.user?.role || "");
+  }
+
+  private static resolveEditableRoleForStage(
+    pdr: any,
+    req: AuthenticatedRequest,
+  ): "EMPLOYEE" | "MANAGER" | "DIRECTOR" | null {
+    if (!req.user || pdr.isCompleted) return null;
+
+    const status = pdr.overallStatus as PdrOverallStatus;
+    const isOwner = pdr.userId === req.user.id;
+    const isLineManager = pdr.linemanager_id === req.user.id;
+    const isDirector = pdr.director_id === req.user.id;
+    const isAdminOverride = PdrController.isAdminOrSuperAdmin(req);
+
+    const employeeStages: PdrOverallStatus[] = [
+      PdrOverallStatus.CREATED_BY_HR,
+      PdrOverallStatus.EMPLOYEE_PENDING,
+      PdrOverallStatus.HR_REVERTED_TO_EMPLOYEE,
+    ];
+    if (isOwner && employeeStages.includes(status)) {
+      return "EMPLOYEE";
+    }
+
+    const managerStages: PdrOverallStatus[] = [
+      PdrOverallStatus.HR_APPROVED_EMPLOYEE,
+      PdrOverallStatus.MANAGER_PENDING,
+      PdrOverallStatus.HR_REVERTED_TO_MANAGER,
+      PdrOverallStatus.EMPLOYEE_REVERT_TO_MANAGER,
+      PdrOverallStatus.MANAGER_REVISING,
+    ];
+    if (isLineManager && managerStages.includes(status)) {
+      return "MANAGER";
+    }
+
+    const directorStages: PdrOverallStatus[] = [
+      PdrOverallStatus.HR_APPROVED_MANAGER,
+      PdrOverallStatus.EMPLOYEE_ACKNOWLEDGED,
+      PdrOverallStatus.DIRECTOR_REVIEWING,
+    ];
+    if ((isDirector || isAdminOverride) && directorStages.includes(status)) {
+      return "DIRECTOR";
+    }
+
+    return null;
+  }
+
   private static assertCanAccessPhase(
     pdr: any,
     req: AuthenticatedRequest,
@@ -25,36 +73,25 @@ export class PdrController {
     }
 
     const isHrLike = PdrController.isHrLike(req);
+    const isAdminOverride = PdrController.isAdminOrSuperAdmin(req);
     const isOwner = pdr.userId === req.user.id;
-    // PDR-assignment-scoped responsibilities: they come from the PDR's own
-    // linemanager_id / director_id snapshots — never from the user's global
-    // userRank. HR/Admin keep their existing override (isHrLike); the
-    // directorReview endpoint additionally honours ADMIN users holding
-    // DIRECTOR rank (existing behaviour, enforced there).
     const isLineManager = pdr.linemanager_id === req.user.id;
     const isDirector = pdr.director_id === req.user.id;
-
-    if (
-      isOwner &&
-      (phase === "employeeAccess" || phase === "employeeAcknowledgement")
-    ) {
-      PdrService.assertEmployeePortalOpen(pdr);
-    }
 
     if (phase === "employeeAccess" && !isOwner) {
       throw new Error("Only the assigned employee can perform this PDR action");
     }
 
     if ((phase === "hrEmployeeApproval" || phase === "hrManagerApproval") && !isHrLike) {
-      throw new Error("Only HR can perform this PDR action");
+      throw new Error("Only HR or Admin can perform this PDR action");
     }
 
     if (phase === "managerAccess" && !isLineManager) {
       throw new Error("Only the assigned line manager can perform this PDR action");
     }
 
-    if (phase === "directorReview" && !isDirector && !isHrLike) {
-      throw new Error("Only the assigned director or HR can perform this PDR action");
+    if (phase === "directorReview" && !isDirector && !isAdminOverride) {
+      throw new Error("Only the assigned director or Admin/SuperAdmin can perform this PDR action");
     }
 
     if (phase === "employeeAcknowledgement" && !isOwner) {
@@ -169,6 +206,21 @@ export class PdrController {
   }
 
   /**
+   * Get assignable Line Managers and Managing Partners (DIRECTOR rank) for PDR reassignment.
+   */
+  static async getAssignableReviewers(req: AuthenticatedRequest, res: Response) {
+    try {
+      const data = await PdrService.getAssignableReviewers();
+      res.status(200).json({ success: true, data });
+    } catch (error: any) {
+      res.status(500).json({
+        success: false,
+        message: error.message || "Failed to fetch assignable reviewers",
+      });
+    }
+  }
+
+  /**
    * Create a new PDR cycle.
    */
   static async createCycle(req: AuthenticatedRequest, res: Response) {
@@ -211,6 +263,7 @@ export class PdrController {
       const section = req.query.section as "mine" | "team" | "all" | undefined;
       const department = req.query.department as string | undefined;
       const companyId = req.query.companyId as string | undefined;
+      const search = req.query.search as string | undefined;
       const includeSummary =
         req.query.includeSummary === "true" || req.query.includeSummary === "1";
 
@@ -218,7 +271,7 @@ export class PdrController {
         req.user.id,
         req.user.role,
         req.user.userRank,
-        { page, limit, status, cycle, section, department, companyId, includeSummary },
+        { page, limit, status, cycle, section, department, companyId, search, includeSummary },
       );
 
       res.status(200).json(result);
@@ -356,45 +409,43 @@ export class PdrController {
   }
 
   /**
-   * Close employee portal access to selected PDRs now or at a future time.
+   * Update line manager and/or director assignments for a specific PDR (HR/Admin/SuperAdmin only)
    */
-  static async bulkCloseEmployeePortal(
-    req: AuthenticatedRequest,
-    res: Response,
-  ) {
+  static async updatePdrAssignments(req: AuthenticatedRequest, res: Response) {
     try {
       if (!req.user) {
         return res.status(401).json({ message: "Unauthorized" });
       }
 
-      const { pdrIds, closeMode, closesAt } = req.body as {
-        pdrIds: number[];
-        closeMode: "NOW" | "SCHEDULED";
-        closesAt?: string;
+      const pdrId = parseInt(req.params.id, 10);
+      const { linemanagerId, directorId } = req.body as {
+        linemanagerId?: string | null;
+        directorId?: string | null;
       };
-      const effectiveClosesAt =
-        closeMode === "NOW" ? new Date() : new Date(closesAt as string);
 
-      const result = await PdrService.bulkCloseEmployeePortal({
-        pdrIds: pdrIds.map(Number),
-        closesAt: effectiveClosesAt,
-        closeMode,
-        closedBy: req.user.id,
-      });
+      if (linemanagerId === undefined && directorId === undefined) {
+        return res.status(400).json({
+          success: false,
+          message: "Provide linemanagerId and/or directorId to update",
+        });
+      }
+
+      const updatedPdr = await PdrService.updatePdrAssignments(
+        pdrId,
+        { linemanagerId, directorId },
+        req.user.id,
+      );
 
       res.status(200).json({
         success: true,
-        message:
-          closeMode === "NOW"
-            ? `Employee access closed for ${result.updatedCount} PDR(s)`
-            : `Employee access closing scheduled for ${result.updatedCount} PDR(s)`,
-        data: result,
+        message: "PDR assignments updated successfully",
+        data: updatedPdr,
       });
     } catch (error: any) {
-      console.error("Error closing employee PDR access:", error);
+      console.error("❌ Error updating PDR assignments:", error);
       res.status(400).json({
         success: false,
-        message: error.message || "Failed to close employee PDR access",
+        message: error.message || "Failed to update PDR assignments",
       });
     }
   }
@@ -633,9 +684,6 @@ export class PdrController {
       } else if (pdr.overallStatus === PdrOverallStatus.HR_REVIEWING_MANAGER) {
         PdrController.assertCanAccessPhase(pdr, req, "hrManagerApproval");
         targetStatus = PdrOverallStatus.HR_APPROVED_MANAGER;
-      } else if (pdr.overallStatus === PdrOverallStatus.DIRECTOR_REVIEWED) {
-        PdrController.assertCanAccessPhase(pdr, req, "employeeAcknowledgement");
-        targetStatus = PdrOverallStatus.COMPLETED;
       } else {
         return res.status(400).json({
           success: false,
@@ -643,13 +691,12 @@ export class PdrController {
         });
       }
 
-      // Use HR role for HR tasks (approve, revert, complete)
-      // HR role is used regardless of userRank for HR operations
+      // HR/Admin/SuperAdmin role is used regardless of userRank for HR operations
       const updatedPdr = await PdrService.transitionStatus(
         {
           pdrId,
           userId: req.user.id,
-          userRole: req.user.role === "HR" ? "HR" : req.user.role, // Ensure HR role is used for HR tasks
+          userRole: req.user.role,
           userRank: req.user.userRank || undefined,
           comment,
         },
@@ -715,11 +762,15 @@ export class PdrController {
         PdrController.assertCanAccessPhase(pdr, req, "hrManagerApproval");
         targetStatus = PdrOverallStatus.HR_REVERTED_TO_MANAGER;
         sentTo = "LINE_MANAGER";
+      } else if (pdr.overallStatus === PdrOverallStatus.EMPLOYEE_DISAGREED) {
+        PdrController.assertCanAccessPhase(pdr, req, "hrManagerApproval");
+        targetStatus = PdrOverallStatus.EMPLOYEE_REVERT_TO_MANAGER;
+        sentTo = "LINE_MANAGER";
       } else {
         return res.status(400).json({
           success: false,
           message:
-            "Invalid status for revert. PDR must be submitted or under review.",
+            "Invalid status for revert. PDR must be submitted, under review, or disagreed by employee.",
         });
       }
 
@@ -734,12 +785,12 @@ export class PdrController {
       );
 
       // Transition status
-      // Use HR role for revert operations
+      // Use HR/Admin/SuperAdmin role for revert operations
       const updatedPdr = await PdrService.transitionStatus(
         {
           pdrId,
           userId: req.user.id,
-          userRole: req.user.role === "HR" ? "HR" : req.user.role,
+          userRole: req.user.role,
           userRank: req.user.userRank || undefined,
           comment: comment || `Reverted with message: ${message}`,
           revertMessage: message,
@@ -784,15 +835,48 @@ export class PdrController {
 
       let targetStatus: PdrOverallStatus;
 
-      if (
-        pdr.overallStatus === PdrOverallStatus.DIRECTOR_REVIEWED ||
-        pdr.overallStatus === PdrOverallStatus.EMPLOYEE_ACKNOWLEDGING ||
-        pdr.overallStatus === PdrOverallStatus.EMPLOYEE_ACKNOWLEDGED
-      ) {
+      if (pdr.overallStatus === PdrOverallStatus.DIRECTOR_REVIEWED) {
+        if (disagree) {
+          return res.status(400).json({
+            success: false,
+            message:
+              "Disagreement is only allowed after manager assessment, not after Director review.",
+          });
+        }
         PdrController.assertCanAccessPhase(pdr, req, "employeeAcknowledgement");
-        targetStatus = disagree
-          ? PdrOverallStatus.EMPLOYEE_DISAGREED
-          : PdrOverallStatus.COMPLETED;
+        targetStatus = PdrOverallStatus.COMPLETED;
+      } else if (pdr.overallStatus === PdrOverallStatus.EMPLOYEE_ACKNOWLEDGING) {
+        PdrController.assertCanAccessPhase(pdr, req, "employeeAcknowledgement");
+        if (disagree) {
+          targetStatus = PdrOverallStatus.EMPLOYEE_DISAGREED;
+          if (comment && comment.trim()) {
+            await PdrService.sendRevertMessage(
+              pdrId,
+              req.user.id,
+              "EMPLOYEE",
+              "HR",
+              comment.trim(),
+              pdr.overallStatus,
+            );
+          }
+        } else {
+          // If director has already reviewed this PDR, acknowledging completes it;
+          // otherwise move to EMPLOYEE_ACKNOWLEDGED so Director can review it.
+          const directorReviewedBefore =
+            Boolean(pdr.director_overall_comment?.trim()) ||
+            Boolean(
+              await prisma.pdrStatusTransition.findFirst({
+                where: {
+                  pdrId,
+                  toStatus: PdrOverallStatus.DIRECTOR_REVIEWED,
+                },
+                select: { id: true },
+              }),
+            );
+          targetStatus = directorReviewedBefore
+            ? PdrOverallStatus.COMPLETED
+            : PdrOverallStatus.EMPLOYEE_ACKNOWLEDGED;
+        }
       } else {
         return res.status(400).json({
           success: false,
@@ -837,18 +921,6 @@ export class PdrController {
         return res.status(401).json({ message: "Unauthorized" });
       }
 
-      const isDirectorLevelAdmin =
-        req.user.role === "ADMIN" && req.user.userRank === "DIRECTOR";
-
-      // ADMIN can only perform director review if they hold DIRECTOR rank
-      if (req.user.role === "ADMIN" && !isDirectorLevelAdmin) {
-        return res.status(403).json({
-          success: false,
-          message:
-            "ADMIN users without DIRECTOR rank cannot perform director review.",
-        });
-      }
-
       const pdrId = parseInt(req.params.id, 10);
       const { comment } = req.body;
 
@@ -861,9 +933,23 @@ export class PdrController {
         });
       }
 
+      const isAssignedDirector = pdr.director_id === req.user.id;
+      const isAdminOverride = PdrController.isAdminOrSuperAdmin(req);
+
+      if (!isAssignedDirector && !isAdminOverride) {
+        return res.status(403).json({
+          success: false,
+          message:
+            "Only the assigned Director/Managing Partner or Admin/SuperAdmin can perform director review.",
+        });
+      }
+
       let targetStatus: PdrOverallStatus;
 
-      if (pdr.overallStatus === PdrOverallStatus.HR_APPROVED_MANAGER) {
+      if (
+        pdr.overallStatus === PdrOverallStatus.HR_APPROVED_MANAGER ||
+        pdr.overallStatus === PdrOverallStatus.EMPLOYEE_ACKNOWLEDGED
+      ) {
         PdrController.assertCanAccessPhase(pdr, req, "directorReview");
         targetStatus = PdrOverallStatus.DIRECTOR_REVIEWING;
       } else if (pdr.overallStatus === PdrOverallStatus.DIRECTOR_REVIEWING) {
@@ -888,11 +974,13 @@ export class PdrController {
         });
       }
 
+      const effectiveRole = isAssignedDirector ? "DIRECTOR" : req.user.role;
+
       const updatedPdr = await PdrService.transitionStatus(
         {
           pdrId,
           userId: req.user.id,
-          userRole: req.user.userRank || req.user.role,
+          userRole: effectiveRole,
           userRank: req.user.userRank || undefined,
           comment,
         },
@@ -989,32 +1077,45 @@ export class PdrController {
         });
       }
 
-      const results: any = {};
-      const phase = PdrService.getPhaseForStatus(pdr.overallStatus);
-      if (phase) {
-        PdrController.assertCanAccessPhase(pdr, req, phase);
+      const editableRole = PdrController.resolveEditableRoleForStage(pdr, req);
+      if (!editableRole) {
+        return res.status(403).json({
+          success: false,
+          message: "You are not allowed to edit this PDR at its current stage",
+        });
       }
 
-      if (personalQualities) {
+      const phase =
+        editableRole === "EMPLOYEE"
+          ? "employeeAccess"
+          : editableRole === "MANAGER"
+            ? "managerAccess"
+            : "directorReview";
+      PdrController.assertCanAccessPhase(pdr, req, phase);
+
+      const results: any = {};
+
+      if (personalQualities && (editableRole === "EMPLOYEE" || editableRole === "MANAGER")) {
         results.personalQualities = await PdrService.savePersonalQualities({
           pdrId,
-          employeeType: personalQualities.employeeType || req.user.role,
+          employeeType: editableRole,
           ratings: personalQualities.ratings,
           comment: personalQualities.comment || "",
         });
       }
 
-      if (goalsTasks) {
+      if (goalsTasks && (editableRole === "EMPLOYEE" || editableRole === "MANAGER")) {
         results.goalsTasks = await PdrService.saveGoalsTasks({
           pdrId,
           goals: goalsTasks,
+          actorType: editableRole,
         });
       }
 
-      if (overallComments) {
+      if (overallComments && (editableRole === "EMPLOYEE" || editableRole === "MANAGER")) {
         results.overallComments = await PdrService.saveOverallComment({
           pdrId,
-          employeeType: overallComments.employeeType || req.user.role,
+          employeeType: editableRole,
           comment: overallComments.comment,
         });
       }
@@ -1022,7 +1123,7 @@ export class PdrController {
       if (comments) {
         results.comment = await PdrService.addComment({
           pdrId,
-          employeeType: req.user.userRank || req.user.role,
+          employeeType: editableRole,
           pdrStatusType: pdr.overallStatus,
           description: comments,
         });
@@ -1066,6 +1167,7 @@ export class PdrController {
         directorOverallComment,
         pdr_timeline,
         comment,
+        expectedLastModifiedAt,
       } = req.body;
 
       const pdr = await prisma.pdr.findUnique({ where: { id: pdrId } });
@@ -1077,27 +1179,36 @@ export class PdrController {
         });
       }
 
-      // Determine employee type based on user role
-      let actualEmployeeType = employeeType;
-      if (!actualEmployeeType) {
-        if (pdr.userId === req.user.id) {
-          actualEmployeeType = "EMPLOYEE";
-        } else if (pdr.linemanager_id === req.user.id) {
-          actualEmployeeType = "MANAGER";
-        }
-      }
-
-      if (!actualEmployeeType) {
-        return res.status(403).json({
-          success: false,
-          message: "You are not assigned to edit this PDR",
-        });
-      }
-
       if (pdr.isCompleted) {
         return res.status(400).json({
           success: false,
           message: "Cannot modify completed PDR",
+        });
+      }
+
+      // Optimistic concurrency guard: reject stale screens so an older tab
+      // cannot silently overwrite newer saved work.
+      if (expectedLastModifiedAt && pdr.lastModifiedAt) {
+        const expectedMs = new Date(expectedLastModifiedAt).getTime();
+        const actualMs = new Date(pdr.lastModifiedAt).getTime();
+        if (!Number.isNaN(expectedMs) && Math.abs(actualMs - expectedMs) > 1000) {
+          return res.status(409).json({
+            success: false,
+            code: "PDR_CONFLICT",
+            message:
+              "This PDR was updated in another session. Please refresh the page before saving.",
+          });
+        }
+      }
+
+      // Derive editing role strictly from assignment + current PDR stage
+      // (never trust arbitrary client employeeType; HR is read-only on others' PDRs)
+      const actualEmployeeType = PdrController.resolveEditableRoleForStage(pdr, req);
+
+      if (!actualEmployeeType) {
+        return res.status(403).json({
+          success: false,
+          message: "You are not allowed to edit this PDR at its current stage",
         });
       }
 

@@ -223,7 +223,7 @@ function installModuleStub(suffix: string, exports: unknown) {
   const originalLoad = Module._load;
   Module._load = function (request: string, parent: any, isMain: boolean) {
     try {
-      const resolved: string = Module._resolveFilename(request, parent);
+      const resolved: string = Module._resolveFilename(request, parent).replace(/\\/g, "/");
       if (resolved.endsWith(suffix)) {
         return exports;
       }

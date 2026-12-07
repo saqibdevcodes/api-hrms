@@ -9,7 +9,6 @@ import {
 import { prisma } from "../lib/prisma";
 import {
   queuePdrCreatedEmail,
-  queuePdrPortalClosureEmail,
   queuePdrStatusEmail,
 } from "../queues/email.jobs";
 
@@ -171,6 +170,53 @@ export class PdrService {
     };
   }
 
+  private static buildPartialPhaseDeadlinesUpdate(
+    deadlines?: PdrPhaseDeadlinesInput,
+  ): Record<string, Date | boolean | null> {
+    if (!deadlines) return {};
+    const fieldMap: Record<
+      keyof PdrPhaseDeadlinesInput,
+      { noRestriction: string; deadline: string }
+    > = {
+      employeeAccess: {
+        noRestriction: "employeeAccessNoRestriction",
+        deadline: "employeeAccessDeadline",
+      },
+      hrEmployeeApproval: {
+        noRestriction: "hrEmployeeApprovalNoRestriction",
+        deadline: "hrEmployeeApprovalDeadline",
+      },
+      managerAccess: {
+        noRestriction: "managerAccessNoRestriction",
+        deadline: "managerAccessDeadline",
+      },
+      hrManagerApproval: {
+        noRestriction: "hrManagerApprovalNoRestriction",
+        deadline: "hrManagerApprovalDeadline",
+      },
+      directorReview: {
+        noRestriction: "directorReviewNoRestriction",
+        deadline: "directorReviewDeadline",
+      },
+      employeeAcknowledgement: {
+        noRestriction: "employeeAcknowledgementNoRestriction",
+        deadline: "employeeAcknowledgementDeadline",
+      },
+    };
+
+    const update: Record<string, Date | boolean | null> = {};
+    for (const key of Object.keys(fieldMap) as (keyof PdrPhaseDeadlinesInput)[]) {
+      const value = deadlines[key];
+      if (!value) continue;
+      const noRestriction = value.noRestriction !== false;
+      update[fieldMap[key].noRestriction] = noRestriction;
+      update[fieldMap[key].deadline] = noRestriction
+        ? null
+        : this.toDateOrNull(value.deadline);
+    }
+    return update;
+  }
+
   static assertPhaseOpen(pdr: any, phase: PdrPhaseKey) {
     const config: Record<PdrPhaseKey, { noRestriction: string; deadline: string; label: string }> = {
       employeeAccess: {
@@ -216,110 +262,6 @@ export class PdrService {
     }
   }
 
-  static assertEmployeePortalOpen(pdr: {
-    employeePortalClosesAt?: Date | string | null;
-  }) {
-    if (!pdr.employeePortalClosesAt) return;
-
-    const closesAt = new Date(pdr.employeePortalClosesAt);
-    if (!Number.isNaN(closesAt.getTime()) && Date.now() >= closesAt.getTime()) {
-      throw new Error(
-        `Employee PDR access was closed by HR on ${closesAt.toLocaleString("en-PK", {
-          timeZone: "Asia/Karachi",
-        })}`,
-      );
-    }
-  }
-
-  static async bulkCloseEmployeePortal(data: {
-    pdrIds: number[];
-    closesAt: Date;
-    closeMode: "NOW" | "SCHEDULED";
-    closedBy: string;
-  }) {
-    const pdrIds = [...new Set(data.pdrIds)];
-    const existingPdrs = await prisma.pdr.findMany({
-      where: { id: { in: pdrIds } },
-      select: {
-        id: true,
-        userId: true,
-        pdr_cycle: true,
-        isCompleted: true,
-      },
-    });
-
-    const closablePdrs = existingPdrs.filter((pdr) => !pdr.isCompleted);
-    if (closablePdrs.length === 0) {
-      throw new Error("No selected PDRs are available for employee portal closing");
-    }
-
-    const closableIds = closablePdrs.map((pdr) => pdr.id);
-    await prisma.pdr.updateMany({
-      where: { id: { in: closableIds } },
-      data: {
-        employeePortalClosesAt: data.closesAt,
-        employeePortalClosedBy: data.closedBy,
-        lastModifiedBy: data.closedBy,
-        lastModifiedAt: new Date(),
-      },
-    });
-
-    const emailResults = await Promise.allSettled(
-      closablePdrs.map((pdr) =>
-        queuePdrPortalClosureEmail({
-          pdrId: pdr.id,
-          closesAt: data.closesAt.toISOString(),
-          closeMode: data.closeMode,
-        }),
-      ),
-    );
-
-    const closesAtLabel = data.closesAt.toLocaleString("en-PK", {
-      timeZone: "Asia/Karachi",
-    });
-    const notificationService = new NotificationService(getSocketManager());
-    await Promise.allSettled(
-      closablePdrs.map((pdr) =>
-        notificationService.createNotificationForUser(pdr.userId, {
-          title:
-            data.closeMode === "NOW"
-              ? "Employee PDR access closed"
-              : "Employee PDR closing scheduled",
-          message:
-            data.closeMode === "NOW"
-              ? `${pdr.pdr_cycle || "Your PDR"} is now read-only for you.`
-              : `${pdr.pdr_cycle || "Your PDR"} becomes read-only on ${closesAtLabel}.`,
-          type: "SYSTEM_ANNOUNCEMENT",
-          priority: "HIGH",
-          data: {
-            pdrId: pdr.id,
-            employeePortalClosesAt: data.closesAt.toISOString(),
-          },
-        }),
-      ),
-    );
-
-    const updatedPdrs = await prisma.pdr.findMany({
-      where: { id: { in: closableIds } },
-      include: pdrInclude,
-    });
-    const foundIds = new Set(existingPdrs.map((pdr) => pdr.id));
-    const skippedIds = pdrIds.filter(
-      (id) => !foundIds.has(id) || !closableIds.includes(id),
-    );
-
-    return {
-      updated: updatedPdrs,
-      updatedCount: updatedPdrs.length,
-      skippedIds,
-      emailQueuedCount: emailResults.filter(
-        (result) => result.status === "fulfilled",
-      ).length,
-      closesAt: data.closesAt,
-      closeMode: data.closeMode,
-    };
-  }
-
   static getPhaseForStatus(status: PdrOverallStatus): PdrPhaseKey | null {
     if (
       ([
@@ -362,9 +304,11 @@ export class PdrService {
     }
 
     if (
-      ([PdrOverallStatus.HR_APPROVED_MANAGER, PdrOverallStatus.DIRECTOR_REVIEWING] as PdrOverallStatus[]).includes(
-        status,
-      )
+      ([
+        PdrOverallStatus.HR_APPROVED_MANAGER,
+        PdrOverallStatus.EMPLOYEE_ACKNOWLEDGED,
+        PdrOverallStatus.DIRECTOR_REVIEWING,
+      ] as PdrOverallStatus[]).includes(status)
     ) {
       return "directorReview";
     }
@@ -373,7 +317,6 @@ export class PdrService {
       ([
         PdrOverallStatus.DIRECTOR_REVIEWED,
         PdrOverallStatus.EMPLOYEE_ACKNOWLEDGING,
-        PdrOverallStatus.EMPLOYEE_ACKNOWLEDGED,
       ] as PdrOverallStatus[]).includes(status)
     ) {
       return "employeeAcknowledgement";
@@ -383,9 +326,85 @@ export class PdrService {
   }
 
   static async getCycles() {
-    return prisma.pdrCycle.findMany({
-      orderBy: [{ isActive: "desc" }, { startDate: "desc" }, { name: "asc" }],
+    const [dbCycles, distinctPdrCycles] = await Promise.all([
+      prisma.pdrCycle.findMany({
+        orderBy: [{ isActive: "desc" }, { startDate: "desc" }, { id: "desc" }],
+      }),
+      prisma.pdr.findMany({
+        where: { pdr_cycle: { not: null } },
+        distinct: ["pdr_cycle"],
+        select: { pdr_cycle: true },
+      }),
+    ]);
+
+    const seen = new Set<string>(dbCycles.map((c) => c.name));
+    const combined: any[] = [...dbCycles];
+
+    for (const row of distinctPdrCycles) {
+      const name = row.pdr_cycle?.trim();
+      if (name && !seen.has(name)) {
+        seen.add(name);
+        combined.push({
+          id: 0,
+          name,
+          description: null,
+          startDate: null,
+          endDate: null,
+          isActive: true,
+        });
+      }
+    }
+
+    const extractYear = (name: string) => {
+      const match = name.match(/\b(20\d{2})\b/);
+      return match ? Number(match[1]) : 0;
+    };
+
+    const effectiveTime = (item: { startDate?: Date | string | null; name?: string | null }) => {
+      if (item.startDate) {
+        const ts = new Date(item.startDate).getTime();
+        if (!Number.isNaN(ts)) return ts;
+      }
+      const yr = extractYear(item.name || "");
+      return yr ? Date.UTC(yr, 0, 1) : 0;
+    };
+
+    combined.sort((a, b) => {
+      const aTime = effectiveTime(a);
+      const bTime = effectiveTime(b);
+      if (aTime !== bTime) return bTime - aTime;
+      const aYear = extractYear(a.name || "");
+      const bYear = extractYear(b.name || "");
+      if (aYear !== bYear) return bYear - aYear;
+      if (Boolean(a.isActive) !== Boolean(b.isActive)) return a.isActive ? -1 : 1;
+      return String(b.name || "").localeCompare(String(a.name || ""));
     });
+
+    return combined;
+  }
+
+  static async getAssignableReviewers() {
+    const users = await prisma.user.findMany({
+      where: {
+        isActive: true,
+        userRank: { in: [UserRank.LINE_MANAGER, UserRank.DIRECTOR] },
+      },
+      select: {
+        id: true,
+        firstName: true,
+        lastName: true,
+        officialEmail: true,
+        email: true,
+        userRank: true,
+        role: true,
+      },
+      orderBy: [{ firstName: "asc" }, { lastName: "asc" }],
+    });
+
+    return {
+      lineManagers: users.filter((u) => u.userRank === UserRank.LINE_MANAGER),
+      managingPartners: users.filter((u) => u.userRank === UserRank.DIRECTOR),
+    };
   }
 
   static async createCycle(data: {
@@ -607,34 +626,26 @@ export class PdrService {
     HR_APPROVED_MANAGER: [
       {
         nextStatus: PdrOverallStatus.DIRECTOR_REVIEWING,
-        allowedRoles: ["DIRECTOR", "HR"],
+        allowedRoles: ["DIRECTOR", "ADMIN", "SUPERADMIN"],
       },
     ],
     DIRECTOR_REVIEWING: [
       {
         nextStatus: PdrOverallStatus.DIRECTOR_REVIEWED,
-        allowedRoles: ["DIRECTOR", "HR"],
+        allowedRoles: ["DIRECTOR", "ADMIN", "SUPERADMIN"],
       },
     ],
     DIRECTOR_REVIEWED: [
       {
         nextStatus: PdrOverallStatus.COMPLETED,
-        allowedRoles: ["EMPLOYEE", "HR"],
+        allowedRoles: ["EMPLOYEE"],
       },
-      {
-        nextStatus: PdrOverallStatus.EMPLOYEE_DISAGREED,
-        allowedRoles: ["EMPLOYEE", "HR"],
-      },
-      {
-        nextStatus: PdrOverallStatus.EMPLOYEE_ACKNOWLEDGING,
-        allowedRoles: ["HR"],
-      }, // legacy support
-      {
-        nextStatus: PdrOverallStatus.EMPLOYEE_ACKNOWLEDGED,
-        allowedRoles: ["HR"],
-      }, // legacy support
     ],
     EMPLOYEE_ACKNOWLEDGING: [
+      {
+        nextStatus: PdrOverallStatus.EMPLOYEE_ACKNOWLEDGED,
+        allowedRoles: ["EMPLOYEE"],
+      },
       { nextStatus: PdrOverallStatus.COMPLETED, allowedRoles: ["EMPLOYEE"] },
       {
         nextStatus: PdrOverallStatus.EMPLOYEE_DISAGREED,
@@ -660,7 +671,10 @@ export class PdrService {
       },
     ],
     EMPLOYEE_ACKNOWLEDGED: [
-      { nextStatus: PdrOverallStatus.COMPLETED, allowedRoles: ["HR"] },
+      {
+        nextStatus: PdrOverallStatus.DIRECTOR_REVIEWING,
+        allowedRoles: ["DIRECTOR", "ADMIN", "SUPERADMIN"],
+      },
     ],
     COMPLETED: [], // No transitions from completed state
   };
@@ -938,9 +952,20 @@ export class PdrService {
     if (!validTransition) return false;
 
     const allowedRoles = validTransition.allowedRoles;
-    const isHR = userRole === "HR" || userRole === "ADMIN"; // Backward compatibility
+    const isHR =
+      userRole === "HR" || userRole === "ADMIN" || userRole === "SUPERADMIN";
+    const isAdminOverride =
+      userRole === "ADMIN" || userRole === "SUPERADMIN";
 
-    // Check if transition requires HR role
+    // Check if transition allows Admin/SuperAdmin override (e.g., director review)
+    if (
+      (allowedRoles.includes("ADMIN") || allowedRoles.includes("SUPERADMIN")) &&
+      isAdminOverride
+    ) {
+      return true;
+    }
+
+    // Check if transition requires HR role (HR, ADMIN, SUPERADMIN)
     if (allowedRoles.includes("HR") && isHR) {
       return true;
     }
@@ -1270,81 +1295,113 @@ export class PdrService {
   private static buildSummaryScopeWhere(
     userId: string,
     userRole: Role,
-    userRank?: UserRank,
+    _userRank?: UserRank,
     section?: "mine" | "team" | "all",
   ): Record<string, unknown> | null {
     const isHR = userRole === Role.HR;
     const isAdmin = userRole === Role.ADMIN || userRole === Role.SUPERADMIN;
 
-    if (isHR) {
-      if (!section) return null;
-
+    if (isHR || isAdmin) {
       if (section === "mine") {
         return { userId };
       }
-      if (section === "team" && userRank === UserRank.LINE_MANAGER) {
+      if (section === "team") {
         return {
           AND: [{ linemanager_id: userId }, { userId: { not: userId } }],
         };
       }
-      if (section === "all") {
-        return {};
-      }
-      return null;
-    }
-
-    if (isAdmin) {
-      return { userId: { not: userId } };
+      return {};
     }
 
     return null;
   }
 
-  private static async getAllSubordinateIds(
+  /**
+   * Returns all PDR IDs visible to a line manager via direct or recursive
+   * subordinate assignments, strictly scoped per (pdr_cycle, companyId) so
+   * managing someone in one cycle/company never leaks their PDRs from other
+   * cycles or companies.
+   */
+  private static async getLineManagerHierarchyPdrIds(
     managerId: string,
-    visited = new Set<string>(),
-  ): Promise<string[]> {
-    const directReports = await prisma.pdr.findMany({
-      where: {
-        linemanager_id: managerId,
-      },
+  ): Promise<number[]> {
+    const visiblePdrIds = new Set<number>();
+    const directPdrs = await prisma.pdr.findMany({
+      where: { linemanager_id: managerId },
       select: {
+        id: true,
         userId: true,
-        user: {
-          select: {
-            userRank: true,
-          },
-        },
+        pdr_cycle: true,
+        companyId: true,
       },
     });
 
-    const subordinateIds: string[] = [];
+    // Group frontier by (pdr_cycle, companyId)
+    const scopeQueue = new Map<
+      string,
+      { pdr_cycle: string | null; companyId: string; managerIds: Set<string> }
+    >();
 
-    for (const report of directReports) {
-      if (visited.has(report.userId)) continue;
+    for (const pdr of directPdrs) {
+      visiblePdrIds.add(pdr.id);
+      const key = `${pdr.companyId}::${pdr.pdr_cycle ?? ""}`;
+      let bucket = scopeQueue.get(key);
+      if (!bucket) {
+        bucket = {
+          pdr_cycle: pdr.pdr_cycle,
+          companyId: pdr.companyId,
+          managerIds: new Set<string>(),
+        };
+        scopeQueue.set(key, bucket);
+      }
+      bucket.managerIds.add(pdr.userId);
+    }
 
-      visited.add(report.userId);
-      subordinateIds.push(report.userId);
+    for (const bucket of scopeQueue.values()) {
+      const visitedManagers = new Set<string>([managerId]);
+      let frontier = [...bucket.managerIds].filter((id) => !visitedManagers.has(id));
 
-      // Only recurse if the subordinate is also a line manager
-      if (report.user?.userRank === UserRank.LINE_MANAGER) {
-        const nestedIds = await this.getAllSubordinateIds(
-          report.userId,
-          visited,
-        );
+      while (frontier.length > 0) {
+        for (const id of frontier) visitedManagers.add(id);
 
-        subordinateIds.push(...nestedIds);
+        const nextPdrs = await prisma.pdr.findMany({
+          where: {
+            linemanager_id: { in: frontier },
+            companyId: bucket.companyId,
+            pdr_cycle: bucket.pdr_cycle,
+          },
+          select: {
+            id: true,
+            userId: true,
+          },
+        });
+
+        const nextFrontier = new Set<string>();
+        for (const pdr of nextPdrs) {
+          visiblePdrIds.add(pdr.id);
+          if (!visitedManagers.has(pdr.userId)) {
+            nextFrontier.add(pdr.userId);
+          }
+        }
+        frontier = [...nextFrontier];
       }
     }
 
-    return subordinateIds;
+    return [...visiblePdrIds];
   }
+
   private static async getTeamHierarchy(
     managerId: string,
+    scope?: { companyId: string; pdr_cycle: string | null },
+    visited = new Set<string>([managerId]),
   ): Promise<TeamHierarchyNode[]> {
     const directReports = await prisma.pdr.findMany({
       where: {
         linemanager_id: managerId,
+        ...(scope && {
+          companyId: scope.companyId,
+          pdr_cycle: scope.pdr_cycle,
+        }),
       },
       include: {
         user: {
@@ -1361,13 +1418,21 @@ export class PdrService {
 
     return Promise.all(
       directReports.map(
-        async (pdr): Promise<TeamHierarchyNode> => ({
-          pdr,
-          children:
-            pdr.user?.userRank === UserRank.LINE_MANAGER
-              ? await this.getTeamHierarchy(pdr.userId)
-              : [],
-        }),
+        async (pdr): Promise<TeamHierarchyNode> => {
+          if (visited.has(pdr.userId)) {
+            return { pdr, children: [] };
+          }
+          const branchVisited = new Set(visited);
+          branchVisited.add(pdr.userId);
+          return {
+            pdr,
+            children: await this.getTeamHierarchy(
+              pdr.userId,
+              { companyId: pdr.companyId, pdr_cycle: pdr.pdr_cycle },
+              branchVisited,
+            ),
+          };
+        },
       ),
     );
   }
@@ -1481,63 +1546,46 @@ export class PdrService {
       };
     };
 
-    // Section-based filtering for HR users
-    if (isHR && filters?.section) {
-      if (filters.section === "mine") {
-        // Section 1: My PDRs (HR's own PDRs)
+    // Section-based filtering for HR, ADMIN, and SUPERADMIN users
+    if (isHR || isAdmin) {
+      if (filters?.section === "mine") {
         baseWhereClause.userId = userId;
-      } else if (
-        filters.section === "team" &&
-        userRank === UserRank.LINE_MANAGER
-      ) {
-        // Section 2: Team PDRs (Only for HR with LINE_MANAGER rank)
-        // PDRs where HR is the line manager, but exclude HR's own PDRs
+      } else if (filters?.section === "team") {
         baseWhereClause.AND = [
           { linemanager_id: userId },
           { userId: { not: userId } },
         ];
-      } else if (filters.section === "all") {
-        // Section 3: All Employee PDRs (HR role functionality)
-        // No filter - shows all PDRs
       }
-    } else if (isAdmin) {
-      // ADMIN can only view all employee PDRs (excluding their own)
-      baseWhereClause.userId = { not: userId };
+      // section === "all" or omitted: full access to all PDRs
     } else {
-      // Non-HR users or HR without section filter.
-      // Visibility is scoped by the PDR's EXPLICIT assignments
-      // (`linemanager_id` / `director_id` snapshots), never by the user's
-      // global userRank — rank alone must not grant cross-access.
+      // Non-HR/Admin users: visibility is strictly scoped per PDR assignment
+      // + cycle/company-scoped line-manager hierarchy.
       if (userRole === Role.EMPLOYEE) {
-        const subordinateIds = await this.getAllSubordinateIds(userId);
+        const hierarchyPdrIds = await this.getLineManagerHierarchyPdrIds(userId);
 
         baseWhereClause.OR = [
           // Own PDRs
           { userId: userId },
 
-          // Team PDRs — the line-management tree discovered through
-          // pdr.linemanager_id (assignment-based), visible across the
-          // cycle exactly as before.
-          ...(subordinateIds.length
-            ? [{ userId: { in: subordinateIds } }]
+          // Cycle/company-scoped direct & indirect subordinate PDRs
+          ...(hierarchyPdrIds.length
+            ? [{ id: { in: hierarchyPdrIds } }]
             : []),
 
-          // Director-assignment PDRs — visible while the director phase is
-          // active (HR approved / director reviewing). A user who is the
-          // assigned director sees these regardless of their global rank.
+          // Director-assignment PDRs — visible in BOTH merged pre-director
+          // statuses (HR_APPROVED_MANAGER & EMPLOYEE_ACKNOWLEDGED) as well as
+          // DIRECTOR_REVIEWING.
           {
             director_id: userId,
             overallStatus: {
               in: [
                 PdrOverallStatus.HR_APPROVED_MANAGER,
+                PdrOverallStatus.EMPLOYEE_ACKNOWLEDGED,
                 PdrOverallStatus.DIRECTOR_REVIEWING,
               ],
             },
           },
         ];
-      } else if (isHR) {
-        // HR role (regardless of rank) sees all PDRs (no additional filter)
-        // No filter applied
       }
     }
 
@@ -1594,7 +1642,13 @@ export class PdrService {
             where: applyCommonFilters({
               director_id: userId,
               userId: { not: userId },
-              overallStatus: {in: [PdrOverallStatus.DIRECTOR_REVIEWING, PdrOverallStatus.HR_APPROVED_MANAGER]},
+              overallStatus: {
+                in: [
+                  PdrOverallStatus.DIRECTOR_REVIEWING,
+                  PdrOverallStatus.HR_APPROVED_MANAGER,
+                  PdrOverallStatus.EMPLOYEE_ACKNOWLEDGED,
+                ],
+              },
             }),
             orderBy: {
               user: {
@@ -1690,34 +1744,22 @@ export class PdrService {
   /**
    * Get single PDR with full details
    */
-  private static async getLineManagerVisibleEmployeeIds(
-    managerUserId: string,
-  ): Promise<string[]> {
-    const allEmployeeIDs = [managerUserId];
-    let managerIDs = [managerUserId];
-    while (managerIDs.length > 0) {
-      const rows = await prisma.pdr.findMany({
-        where: { linemanager_id: { in: managerIDs } },
-        select: { userId: true },
-      });
-      managerIDs = rows.map((r) => r.userId);
-      allEmployeeIDs.push(...managerIDs);
-    }
-    return [...new Set(allEmployeeIDs)];
-  }
-
-  /**
-   * Get single PDR with full details
-   */
   static async getPdrById(
     pdrId: number,
     userId: string,
     userRole: Role,
-    userRank?: UserRank,
+    _userRank?: UserRank,
   ) {
     const pdr = await prisma.pdr.findUnique({
       where: { id: pdrId },
       include: {
+        company: {
+          select: {
+            id: true,
+            name: true,
+            isDefault: true,
+          },
+        },
         user: true,
         linemanager: true,
         director: true,
@@ -1743,21 +1785,26 @@ export class PdrService {
       throw new Error("PDR not found");
     }
 
-    let canViewAsLineManager = false;
+    let canViewViaHierarchy = false;
 
-    if (userRank === UserRank.LINE_MANAGER && userRole === Role.EMPLOYEE) {
-      const visibleEmployeeIds =
-        await this.getLineManagerVisibleEmployeeIds(userId);
-      canViewAsLineManager = visibleEmployeeIds.includes(pdr.userId);
+    if (
+      userRole === Role.EMPLOYEE &&
+      pdr.userId !== userId &&
+      pdr.linemanager_id !== userId &&
+      pdr.director_id !== userId
+    ) {
+      const visiblePdrIds = await this.getLineManagerHierarchyPdrIds(userId);
+      canViewViaHierarchy = visiblePdrIds.includes(pdr.id);
     }
 
     const hasAccess =
+      userRole === Role.SUPERADMIN ||
       userRole === Role.ADMIN ||
       userRole === Role.HR ||
       pdr.userId === userId ||
-      pdr.linemanager_id === userId || // optional; covered by tree anyway
+      pdr.linemanager_id === userId ||
       pdr.director_id === userId ||
-      canViewAsLineManager;
+      canViewViaHierarchy;
 
     if (!hasAccess) {
       throw new Error("Access denied to this PDR");
@@ -1880,28 +1927,31 @@ export class PdrService {
   /**
    * Save PDR Personal Qualities (Part 1)
    */
-  static async savePersonalQualities(data: {
-    pdrId: number;
-    employeeType: string; // "EMPLOYEE" or "MANAGER"
-    ratings: {
-      communication: number;
-      innovation: number;
-      work_ethics: number;
-      teamwork: number;
-      maturity: number;
-      initiative: number;
-      self_management: number;
-      customer_focus: number;
-      sense_of_responsibilities: number;
-      accountability: number;
-      work_knowledge: number;
-      attendance: number;
-      leadership: number;
-    };
-    comment: string;
-  }) {
+  static async savePersonalQualities(
+    data: {
+      pdrId: number;
+      employeeType: string; // "EMPLOYEE" or "MANAGER"
+      ratings: {
+        communication: number;
+        innovation: number;
+        work_ethics: number;
+        teamwork: number;
+        maturity: number;
+        initiative: number;
+        self_management: number;
+        customer_focus: number;
+        sense_of_responsibilities: number;
+        accountability: number;
+        work_knowledge: number;
+        attendance: number;
+        leadership: number;
+      };
+      comment: string;
+    },
+    db: any = prisma,
+  ) {
     // Check if entry already exists for this PDR and employee type
-    const existing = await prisma.pdrPersonalQuality.findFirst({
+    const existing = await db.pdrPersonalQuality.findFirst({
       where: {
         pdr_id: data.pdrId,
         employee_type: data.employeeType,
@@ -1910,7 +1960,7 @@ export class PdrService {
 
     if (existing) {
       // Update existing
-      return await prisma.pdrPersonalQuality.update({
+      return await db.pdrPersonalQuality.update({
         where: { id: existing.id },
         data: {
           communication: data.ratings.communication,
@@ -1932,7 +1982,7 @@ export class PdrService {
       });
     } else {
       // Create new
-      return await prisma.pdrPersonalQuality.create({
+      return await db.pdrPersonalQuality.create({
         data: {
           pdr_id: data.pdrId,
           employee_type: data.employeeType,
@@ -1957,62 +2007,138 @@ export class PdrService {
   }
 
   /**
-   * Save PDR Goals and Tasks (Part 2)
+   * Save PDR Goals and Tasks (Part 2) while preserving existing goal IDs and
+   * protecting the other party's rating column.
    */
-  static async saveGoalsTasks(data: {
-    pdrId: number;
-    goals: {
-      id?: number; // For updates
-      task: string;
-      employee_self_rating: number;
-      linemanager_rating: number;
-    }[];
-  }) {
-    // Delete existing goals for this PDR
-    await prisma.pdrGoalsTask.deleteMany({
+  static async saveGoalsTasks(
+    data: {
+      pdrId: number;
+      actorType?: "EMPLOYEE" | "MANAGER";
+      goals: {
+        id?: number | string;
+        task: string;
+        employee_self_rating: number;
+        linemanager_rating: number;
+      }[];
+    },
+    db: any = prisma,
+  ) {
+    const existingGoals = await db.pdrGoalsTask.findMany({
       where: { pdr_id: data.pdrId },
+      orderBy: { id: "asc" },
     });
+    const existingById = new Map<number, any>(
+      existingGoals.map((g: any) => [g.id, g]),
+    );
 
-    // Filter out goals with empty tasks
     const validGoals = data.goals.filter(
       (goal) => goal.task && goal.task.trim() !== "",
     );
 
-    // If no valid goals, return empty array
-    if (validGoals.length === 0) {
-      return [];
+    if (data.actorType === "MANAGER") {
+      // Manager can only update linemanager_rating on existing goals —
+      // never overwrite employee task text, employee_self_rating, or delete goals.
+      const updatedGoals = [];
+      for (const goal of validGoals) {
+        const numericId =
+          typeof goal.id === "number"
+            ? goal.id
+            : typeof goal.id === "string" && /^\d+$/.test(goal.id)
+              ? Number(goal.id)
+              : null;
+        const match =
+          (numericId !== null ? existingById.get(numericId) : undefined) ||
+          existingGoals.find(
+            (eg: any) => eg.task.trim() === goal.task.trim(),
+          );
+        if (match) {
+          const updated = await db.pdrGoalsTask.update({
+            where: { id: match.id },
+            data: {
+              linemanager_rating: Number(goal.linemanager_rating) || 0,
+              datetime: new Date(),
+            },
+          });
+          updatedGoals.push(updated);
+        }
+      }
+      return updatedGoals;
     }
 
-    // Create new goals
-    const createdGoals = await Promise.all(
-      validGoals.map((goal) =>
-        prisma.pdrGoalsTask.create({
+    // EMPLOYEE (or legacy untyped): preserve existing goal IDs & any existing
+    // linemanager_rating when updating in place; delete only goals removed by employee.
+    const keptIds = new Set<number>();
+    const savedGoals = [];
+
+    for (const goal of validGoals) {
+      const numericId =
+        typeof goal.id === "number"
+          ? goal.id
+          : typeof goal.id === "string" && /^\d+$/.test(goal.id)
+            ? Number(goal.id)
+            : null;
+      const existing = numericId !== null ? existingById.get(numericId) : undefined;
+
+      if (existing) {
+        keptIds.add(existing.id);
+        const updated = await db.pdrGoalsTask.update({
+          where: { id: existing.id },
+          data: {
+            task: goal.task.trim(),
+            employee_self_rating: Number(goal.employee_self_rating) || 0,
+            linemanager_rating:
+              data.actorType === "EMPLOYEE"
+                ? existing.linemanager_rating
+                : Number(goal.linemanager_rating) || 0,
+            datetime: new Date(),
+          },
+        });
+        savedGoals.push(updated);
+      } else {
+        const created = await db.pdrGoalsTask.create({
           data: {
             pdr_id: data.pdrId,
             task: goal.task.trim(),
-            employee_self_rating: goal.employee_self_rating || 0,
-            linemanager_rating: goal.linemanager_rating || 0,
+            employee_self_rating: Number(goal.employee_self_rating) || 0,
+            linemanager_rating:
+              data.actorType === "EMPLOYEE"
+                ? 0
+                : Number(goal.linemanager_rating) || 0,
             datetime: new Date(),
           },
-        }),
-      ),
-    );
+        });
+        keptIds.add(created.id);
+        savedGoals.push(created);
+      }
+    }
 
-    return createdGoals;
+    const removedIds = existingGoals
+      .map((g: any) => g.id)
+      .filter((id: number) => !keptIds.has(id));
+    if (removedIds.length > 0) {
+      await db.pdrGoalsTask.deleteMany({
+        where: { pdr_id: data.pdrId, id: { in: removedIds } },
+      });
+    }
+
+    return savedGoals;
   }
 
   /**
    * Add a general comment to the PDR
    */
-  static async addComment(data: {
-    pdrId: number;
-    employeeType: string;
-    pdrStatusType: string;
-    description: string;
-    commentType?: string;
-    sentTo?: string;
-  }) {
-    return await prisma.pdrComment.create({
+  static async addComment(
+    data: {
+      pdrId: number;
+      employeeType: string;
+      pdrStatusType: string;
+      description: string;
+      commentType?: string;
+      sentTo?: string;
+    },
+    db: any = prisma,
+  ) {
+    return await db.pdrComment.create({
       data: {
         pdr_id: data.pdrId,
         employee_type: data.employeeType,
@@ -2028,13 +2154,16 @@ export class PdrService {
   /**
    * Save PDR Overall Comment
    */
-  static async saveOverallComment(data: {
-    pdrId: number;
-    employeeType: string; // "EMPLOYEE" or "MANAGER"
-    comment: string;
-  }) {
+  static async saveOverallComment(
+    data: {
+      pdrId: number;
+      employeeType: string; // "EMPLOYEE" or "MANAGER"
+      comment: string;
+    },
+    db: any = prisma,
+  ) {
     // Check if entry already exists
-    const existing = await prisma.pdrOverallComment.findFirst({
+    const existing = await db.pdrOverallComment.findFirst({
       where: {
         pdr_id: data.pdrId,
         employee_type: data.employeeType,
@@ -2042,7 +2171,7 @@ export class PdrService {
     });
 
     if (existing) {
-      return await prisma.pdrOverallComment.update({
+      return await db.pdrOverallComment.update({
         where: { id: existing.id },
         data: {
           comment: data.comment,
@@ -2050,7 +2179,7 @@ export class PdrService {
         },
       });
     } else {
-      return await prisma.pdrOverallComment.create({
+      return await db.pdrOverallComment.create({
         data: {
           pdr_id: data.pdrId,
           employee_type: data.employeeType,
@@ -2062,12 +2191,12 @@ export class PdrService {
   }
 
   /**
-   * Save complete PDR form data
+   * Save complete PDR form data atomically with strict per-role field protection
    */
   static async savePdrFormData(data: {
     pdrId: number;
     userId: string;
-    employeeType: string; // "EMPLOYEE", "MANAGER", or "DIRECTOR"
+    employeeType: "EMPLOYEE" | "MANAGER" | "DIRECTOR" | string;
     part1?: {
       ratings: {
         communication: number;
@@ -2089,7 +2218,7 @@ export class PdrService {
     };
     part2?: {
       goals: {
-        id?: number;
+        id?: number | string;
         task: string;
         employee_self_rating: number;
         linemanager_rating: number;
@@ -2111,104 +2240,245 @@ export class PdrService {
     // Optional comment to record along with this save
     comment?: string;
   }) {
-    // Prepare update data
+    return await prisma.$transaction(async (tx: any) => {
+      const updateData: any = {
+        lastModifiedBy: data.userId,
+        lastModifiedAt: new Date(),
+      };
+
+      // Timeline: ONLY employee can set this
+      if (data.pdr_timeline !== undefined && data.employeeType === "EMPLOYEE") {
+        updateData.pdr_timeline = data.pdr_timeline;
+      }
+
+      // Manager recommendations: ONLY manager can set these
+      if (data.managerRecommendations && data.employeeType === "MANAGER") {
+        updateData.training_required =
+          data.managerRecommendations.trainingRequired;
+        updateData.training_description =
+          data.managerRecommendations.trainingDescription || null;
+        updateData.promotion_recommended =
+          data.managerRecommendations.promotionRecommended;
+        updateData.promotion_description =
+          data.managerRecommendations.promotionDescription || null;
+      }
+
+      // Director overall comment: ONLY director (or admin override) can set this
+      if (
+        data.directorOverallComment !== undefined &&
+        data.employeeType === "DIRECTOR"
+      ) {
+        updateData.director_overall_comment = data.directorOverallComment;
+      }
+
+      const updatedPdr = await tx.pdr.update({
+        where: { id: data.pdrId },
+        data: updateData,
+      });
+
+      const results: any = {};
+
+      // Save Part 1 ONLY for EMPLOYEE or MANAGER (never DIRECTOR)
+      if (
+        data.part1 &&
+        (data.employeeType === "EMPLOYEE" || data.employeeType === "MANAGER")
+      ) {
+        results.personalQualities = await this.savePersonalQualities(
+          {
+            pdrId: data.pdrId,
+            employeeType: data.employeeType,
+            ratings: data.part1.ratings,
+            comment:
+              data.employeeType === "EMPLOYEE"
+                ? data.part1.employeeRemarks || ""
+                : data.part1.managerRemarks || "",
+          },
+          tx,
+        );
+      }
+
+      // Save Part 2 ONLY for EMPLOYEE or MANAGER (never DIRECTOR)
+      if (
+        data.part2 &&
+        (data.employeeType === "EMPLOYEE" || data.employeeType === "MANAGER")
+      ) {
+        results.goalsTasks = await this.saveGoalsTasks(
+          {
+            pdrId: data.pdrId,
+            actorType: data.employeeType,
+            goals: data.part2.goals,
+          },
+          tx,
+        );
+
+        if (
+          data.employeeType === "EMPLOYEE" &&
+          data.part2.employeeRemarks !== undefined
+        ) {
+          results.employeeOverallComment = await this.saveOverallComment(
+            {
+              pdrId: data.pdrId,
+              employeeType: "EMPLOYEE",
+              comment: data.part2.employeeRemarks,
+            },
+            tx,
+          );
+        }
+
+        if (
+          data.employeeType === "MANAGER" &&
+          data.part2.managerRemarks !== undefined
+        ) {
+          results.managerOverallComment = await this.saveOverallComment(
+            {
+              pdrId: data.pdrId,
+              employeeType: "MANAGER",
+              comment: data.part2.managerRemarks,
+            },
+            tx,
+          );
+        }
+      }
+
+      // Save optional comment if provided
+      if (data.comment && data.comment.trim()) {
+        results.comment = await this.addComment(
+          {
+            pdrId: data.pdrId,
+            employeeType: data.employeeType,
+            pdrStatusType: updatedPdr.overallStatus || "UNKNOWN",
+            description: data.comment.trim(),
+            commentType: "GENERAL",
+          },
+          tx,
+        );
+      }
+
+      return results;
+    });
+  }
+
+  /**
+   * Update line manager and/or director assignments for a specific PDR
+   */
+  static async updatePdrAssignments(
+    pdrId: number,
+    data: {
+      linemanagerId?: string | null;
+      directorId?: string | null;
+    },
+    modifiedBy: string,
+  ) {
+    const pdr = await prisma.pdr.findUnique({
+      where: { id: pdrId },
+      select: {
+        id: true,
+        userId: true,
+        companyId: true,
+        isCompleted: true,
+        pdr_cycle: true,
+        linemanager_id: true,
+        director_id: true,
+        user: {
+          select: {
+            firstName: true,
+            lastName: true,
+          },
+        },
+      },
+    });
+
+    if (!pdr) {
+      throw new Error("PDR not found");
+    }
+    if (pdr.isCompleted) {
+      throw new Error("Cannot change assignments on a completed PDR");
+    }
+
     const updateData: any = {
-      lastModifiedBy: data.userId,
+      lastModifiedBy: modifiedBy,
       lastModifiedAt: new Date(),
     };
 
-    // Add timeline if provided (only employee can set this)
-    if (data.pdr_timeline !== undefined && data.employeeType === "EMPLOYEE") {
-      updateData.pdr_timeline = data.pdr_timeline;
+    if (data.linemanagerId !== undefined) {
+      const lmId = data.linemanagerId ? data.linemanagerId.trim() : null;
+      if (lmId) {
+        if (lmId === pdr.userId) {
+          throw new Error("Employee cannot be assigned as their own line manager");
+        }
+        const lmUser = await prisma.user.findUnique({
+          where: { id: lmId },
+          select: { id: true, isActive: true },
+        });
+        if (!lmUser) {
+          throw new Error("Selected line manager was not found");
+        }
+      }
+      updateData.linemanager_id = lmId;
     }
 
-    // Add manager recommendations if provided
-    if (data.managerRecommendations) {
-      updateData.training_required =
-        data.managerRecommendations.trainingRequired;
-      updateData.training_description =
-        data.managerRecommendations.trainingDescription || null;
-      updateData.promotion_recommended =
-        data.managerRecommendations.promotionRecommended;
-      updateData.promotion_description =
-        data.managerRecommendations.promotionDescription || null;
+    if (data.directorId !== undefined) {
+      const dirId = data.directorId ? data.directorId.trim() : null;
+      if (dirId) {
+        if (dirId === pdr.userId) {
+          throw new Error("Employee cannot be assigned as their own director");
+        }
+        const dirUser = await prisma.user.findUnique({
+          where: { id: dirId },
+          select: { id: true, isActive: true },
+        });
+        if (!dirUser) {
+          throw new Error("Selected director was not found");
+        }
+      }
+      updateData.director_id = dirId;
     }
 
-    // Add director's overall comment if provided
-    if (data.directorOverallComment !== undefined) {
-      updateData.director_overall_comment = data.directorOverallComment;
-    }
-
-    // Update PDR
-    await prisma.pdr.update({
-      where: { id: data.pdrId },
+    const updatedPdr = await prisma.pdr.update({
+      where: { id: pdrId },
       data: updateData,
+      include: pdrInclude,
     });
 
-    const results: any = {};
+    // Notify newly assigned Line Manager / Managing Partner
+    try {
+      const socketManager = getSocketManager();
+      const notificationService = new NotificationService(socketManager);
+      const employeeName = pdr.user
+        ? `${pdr.user.firstName || ""} ${pdr.user.lastName || ""}`.trim() || "Employee"
+        : "Employee";
+      const cycleName = pdr.pdr_cycle ?? "";
 
-    // Save Part 1 if provided
-    if (data.part1) {
-      // Save based on the employeeType - this ensures only the correct user's data is saved
-      results.personalQualities = await this.savePersonalQualities({
-        pdrId: data.pdrId,
-        employeeType: data.employeeType,
-        ratings: data.part1.ratings,
-        comment:
-          data.employeeType === "EMPLOYEE"
-            ? data.part1.employeeRemarks || ""
-            : data.employeeType === "MANAGER"
-              ? data.part1.managerRemarks || ""
-              : "",
-      });
-    }
-
-    // Save Part 2 if provided
-    if (data.part2) {
-      results.goalsTasks = await this.saveGoalsTasks({
-        pdrId: data.pdrId,
-        goals: data.part2.goals,
-      });
-
-      // Save Part 2 overall comments based on employeeType
       if (
-        data.employeeType === "EMPLOYEE" &&
-        data.part2.employeeRemarks !== undefined
+        updateData.linemanager_id &&
+        updateData.linemanager_id !== pdr.linemanager_id
       ) {
-        results.employeeOverallComment = await this.saveOverallComment({
-          pdrId: data.pdrId,
-          employeeType: "EMPLOYEE",
-          comment: data.part2.employeeRemarks,
-        });
+        await notificationService.sendPdrManagerPendingNotification(
+          updateData.linemanager_id,
+          employeeName,
+          cycleName,
+        );
       }
 
       if (
-        data.employeeType === "MANAGER" &&
-        data.part2.managerRemarks !== undefined
+        updateData.director_id &&
+        updateData.director_id !== pdr.director_id
       ) {
-        results.managerOverallComment = await this.saveOverallComment({
-          pdrId: data.pdrId,
-          employeeType: "MANAGER",
-          comment: data.part2.managerRemarks,
-        });
+        await notificationService.sendPdrManagerSectionApprovedNotification(
+          updateData.director_id,
+          employeeName,
+          cycleName,
+        );
       }
+    } catch (notificationError) {
+      console.error(
+        "Error sending PDR reassignment notification:",
+        notificationError,
+      );
     }
 
-    // Save optional comment if provided
-    if (data.comment && data.comment.trim()) {
-      const pdr = await prisma.pdr.findUnique({ where: { id: data.pdrId } });
-      results.comment = await this.addComment({
-        pdrId: data.pdrId,
-        employeeType: data.employeeType,
-        pdrStatusType: pdr?.overallStatus || "UNKNOWN",
-        description: data.comment.trim(),
-        commentType: "GENERAL",
-      });
-    }
-
-    return results;
+    return updatedPdr;
   }
-
 
   static async updatePdrDeadlines(
     pdrId: number,
@@ -2237,7 +2507,7 @@ export class PdrService {
     if (pdr.isCompleted) {
       throw new Error("Cannot modify deadlines on a completed PDR");
     }
-    const deadlineData = this.mapPhaseDeadlines(phaseDeadlines);
+    const deadlineData = this.buildPartialPhaseDeadlinesUpdate(phaseDeadlines);
     const updatedPdr = await prisma.pdr.update({
       where: { id: pdrId },
       data: {
@@ -2245,17 +2515,7 @@ export class PdrService {
         ...(pdr_timeline !== undefined && { pdr_timeline }),
         lastModifiedAt: new Date(),
       },
-      include: {
-        user: {
-          select: {
-            id: true,
-            firstName: true,
-            lastName: true,
-            officialEmail: true,
-            department: true,
-          },
-        },
-      },
+      include: pdrInclude,
     });
 
     // Notify all parties whose deadline may have changed
