@@ -1,5 +1,7 @@
 # Iris Communications HRMS Backend API
 
+For GitHub Actions deployment to the Webuzo VPS through Passenger, see [DEPLOYMENT.md](DEPLOYMENT.md).
+
 A robust, scalable backend API for the Iris Communications Human Resource Management System. Built with Node.js, Express, TypeScript, Prisma, and MySQL.
 
 ## 🏢 Overview

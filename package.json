@@ -3,8 +3,10 @@
   "version": "1.0.0",
   "main": "index.ts",
   "scripts": {
-    "start": "nodemon --exec ts-node src/index.ts",
-    "build": "tsc",
+    "start": "node init && nodemon --exec ts-node src/index.ts",
+    "build": "node init && tsc",
+    "start:production": "node init && node dist/index.js",
+    "test:ci": "tsx tests/attendance-timing.test.ts && tsx tests/employee-attendance-history.test.ts && tsx tests/employee-company-validation.test.ts && tsx tests/contract-type-duration.test.ts && tsx tests/pdr-export-workbook.test.ts && tsx tests/pdr-export-api.test.ts",
     "vercel-build": "prisma generate && tsc",
     "test": "echo \"Error: no test specified\" && exit 1",
     "test:attendance": "tsx tests/attendance-timing.test.ts",
